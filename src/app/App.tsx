@@ -23,6 +23,7 @@ interface ModEntry {
   gameVersion: string;
   author: string;
   description: string;
+  sha1: string;
   sha256: string;
   md5: string;
   fileSize: string;
@@ -32,7 +33,9 @@ interface ModEntry {
 
 type SortKey = "filename" | "modId" | "siteName" | "status";
 
-const KNOWN_MODS: Record<
+const MODRINTH_API_BASE = "https://api.modrinth.com/v2";
+
+const LOCAL_FALLBACK_MODS: Record<
   string,
   {
     siteName: string;
@@ -71,6 +74,56 @@ const KNOWN_MODS: Record<
     status: "verified",
   },
 };
+
+interface ModrinthVersionFile {
+  hashes: {
+    sha1?: string;
+    sha512?: string;
+  };
+  url: string;
+  filename: string;
+  primary: boolean;
+}
+
+interface ModrinthVersion {
+  id: string;
+  project_id?: string;
+  mod_id?: string;
+  author_id: string;
+  version_number: string;
+  name: string;
+  game_versions: string[];
+  loaders: string[];
+  files: ModrinthVersionFile[];
+  date_published: string;
+}
+
+interface ModrinthProject {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+}
+
+interface ModrinthUser {
+  id: string;
+  username: string;
+  name: string | null;
+}
+
+interface FileAnalysis {
+  id: string;
+  file: File;
+  filename: string;
+  modIdGuess: string;
+  versionGuess: string;
+  gameVersionGuess: string;
+  fileSize: string;
+  uploadDate: string;
+  sha1: string;
+  sha256: string;
+  md5: string;
+}
 
 function toHex(buffer: ArrayBuffer): string {
   return Array.from(new Uint8Array(buffer), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -213,8 +266,8 @@ function deriveModId(fileName: string): string {
   return candidate || "unknown-mod";
 }
 
-function createSiteData(modId: string): Pick<ModEntry, "siteName" | "siteUrl" | "author" | "description" | "status"> {
-  const known = KNOWN_MODS[modId];
+function createFallbackSiteData(modId: string): Pick<ModEntry, "siteName" | "siteUrl" | "author" | "description" | "status"> {
+  const known = LOCAL_FALLBACK_MODS[modId];
 
   if (known) {
     return known;
@@ -229,29 +282,224 @@ function createSiteData(modId: string): Pick<ModEntry, "siteName" | "siteUrl" | 
   };
 }
 
-async function buildModEntry(file: File, index: number): Promise<ModEntry> {
+function chunk<T>(items: T[], size: number): T[][] {
+  if (items.length === 0) {
+    return [];
+  }
+
+  const result: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    result.push(items.slice(index, index + size));
+  }
+  return result;
+}
+
+async function fetchModrinthVersionsBySha1(sha1Hashes: string[]): Promise<Map<string, ModrinthVersion>> {
+  if (sha1Hashes.length === 0) {
+    return new Map();
+  }
+
+  const response = await fetch(`${MODRINTH_API_BASE}/version_files`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      hashes: sha1Hashes,
+      algorithm: "sha1",
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Modrinth version lookup failed: ${response.status}`);
+  }
+
+  const payload = (await response.json()) as Record<string, ModrinthVersion>;
+  const versionMap = new Map<string, ModrinthVersion>();
+
+  for (const [hash, version] of Object.entries(payload)) {
+    versionMap.set(hash.toLowerCase(), version);
+  }
+
+  return versionMap;
+}
+
+async function fetchModrinthProjectsByIds(projectIds: string[]): Promise<Map<string, ModrinthProject>> {
+  const projectMap = new Map<string, ModrinthProject>();
+
+  for (const projectIdChunk of chunk(projectIds, 80)) {
+    const idsParam = encodeURIComponent(JSON.stringify(projectIdChunk));
+    const response = await fetch(`${MODRINTH_API_BASE}/projects?ids=${idsParam}`);
+    if (!response.ok) {
+      continue;
+    }
+
+    const projects = (await response.json()) as ModrinthProject[];
+    for (const project of projects) {
+      projectMap.set(project.id, project);
+    }
+  }
+
+  return projectMap;
+}
+
+async function fetchModrinthUsersByIds(userIds: string[]): Promise<Map<string, ModrinthUser>> {
+  const userMap = new Map<string, ModrinthUser>();
+
+  for (const userIdChunk of chunk(userIds, 80)) {
+    const idsParam = encodeURIComponent(JSON.stringify(userIdChunk));
+    const response = await fetch(`${MODRINTH_API_BASE}/users?ids=${idsParam}`);
+    if (!response.ok) {
+      continue;
+    }
+
+    const users = (await response.json()) as ModrinthUser[];
+    for (const user of users) {
+      userMap.set(user.id, user);
+    }
+  }
+
+  return userMap;
+}
+
+async function analyzeFile(file: File, index: number): Promise<FileAnalysis> {
   const buffer = await file.arrayBuffer();
-  const sha256Buffer = await crypto.subtle.digest("SHA-256", buffer);
+  const [sha1Buffer, sha256Buffer] = await Promise.all([
+    crypto.subtle.digest("SHA-1", buffer),
+    crypto.subtle.digest("SHA-256", buffer),
+  ]);
+
+  const sha1 = toHex(sha1Buffer);
   const sha256 = toHex(sha256Buffer);
   const md5 = md5FromArrayBuffer(buffer);
 
   const filename = file.name;
-  const modId = deriveModId(filename);
-  const siteData = createSiteData(modId);
-
   return {
     id: `${Date.now()}-${index}-${filename}`,
     file,
     filename,
-    modId,
-    version: extractVersion(filename),
-    gameVersion: extractGameVersion(filename),
+    modIdGuess: deriveModId(filename),
+    versionGuess: extractVersion(filename),
+    gameVersionGuess: extractGameVersion(filename),
     fileSize: formatFileSize(file.size),
     uploadDate: new Date().toLocaleDateString("ru-RU"),
+    sha1,
     sha256,
     md5,
-    ...siteData,
   };
+}
+
+function buildModEntryFromAnalysis(
+  analysis: FileAnalysis,
+  versionMap: Map<string, ModrinthVersion>,
+  projectMap: Map<string, ModrinthProject>,
+  userMap: Map<string, ModrinthUser>,
+  modrinthLookupUnavailable: boolean,
+): ModEntry {
+  const matchedVersion = versionMap.get(analysis.sha1);
+
+  if (matchedVersion) {
+    const projectId = matchedVersion.project_id ?? matchedVersion.mod_id ?? "";
+    const project = projectMap.get(projectId);
+    const author = userMap.get(matchedVersion.author_id);
+
+    const modId = project?.slug ?? analysis.modIdGuess;
+    const siteName = project?.title ?? matchedVersion.name ?? "Modrinth";
+    const siteUrl = project?.slug
+      ? `https://modrinth.com/mod/${project.slug}/version/${matchedVersion.id}`
+      : projectId
+        ? `https://modrinth.com/mod/${projectId}`
+        : "";
+    const version = matchedVersion.version_number || analysis.versionGuess;
+    const gameVersion = matchedVersion.game_versions?.[0] ?? analysis.gameVersionGuess;
+    const loaderLine = matchedVersion.loaders?.length ? `Загрузчики: ${matchedVersion.loaders.join(", ")}` : "";
+    const description = project?.description?.trim() || loaderLine || "Файл найден в Modrinth по хэшу.";
+    const publishedDate = matchedVersion.date_published
+      ? new Date(matchedVersion.date_published).toLocaleDateString("ru-RU")
+      : analysis.uploadDate;
+
+    return {
+      id: analysis.id,
+      file: analysis.file,
+      filename: analysis.filename,
+      modId,
+      siteName,
+      siteUrl,
+      version,
+      gameVersion,
+      author: author?.name || author?.username || "Modrinth",
+      description,
+      sha1: analysis.sha1,
+      sha256: analysis.sha256,
+      md5: analysis.md5,
+      fileSize: analysis.fileSize,
+      uploadDate: publishedDate,
+      status: "verified",
+    };
+  }
+
+  const fallback = createFallbackSiteData(analysis.modIdGuess);
+  const fallbackDescription = modrinthLookupUnavailable
+    ? "Не удалось получить ответ от Modrinth API. Проверьте интернет и повторите попытку."
+    : fallback.description;
+
+  return {
+    id: analysis.id,
+    file: analysis.file,
+    filename: analysis.filename,
+    modId: analysis.modIdGuess,
+    siteName: fallback.siteName,
+    siteUrl: fallback.siteUrl,
+    version: analysis.versionGuess,
+    gameVersion: analysis.gameVersionGuess,
+    author: fallback.author,
+    description: fallbackDescription,
+    sha1: analysis.sha1,
+    sha256: analysis.sha256,
+    md5: analysis.md5,
+    fileSize: analysis.fileSize,
+    uploadDate: analysis.uploadDate,
+    status: fallback.status,
+  };
+}
+
+async function buildModEntries(files: File[]): Promise<ModEntry[]> {
+  const analyses: FileAnalysis[] = [];
+  for (const [index, file] of files.entries()) {
+    analyses.push(await analyzeFile(file, index));
+  }
+
+  let modrinthLookupUnavailable = false;
+  let versionMap = new Map<string, ModrinthVersion>();
+  let projectMap = new Map<string, ModrinthProject>();
+  let userMap = new Map<string, ModrinthUser>();
+
+  try {
+    const sha1Hashes = analyses.map((analysis) => analysis.sha1);
+    versionMap = await fetchModrinthVersionsBySha1(sha1Hashes);
+
+    const uniqueProjectIds = [...new Set(
+      [...versionMap.values()]
+        .map((version) => version.project_id ?? version.mod_id ?? "")
+        .filter((value) => value.length > 0),
+    )];
+    const uniqueUserIds = [...new Set(
+      [...versionMap.values()]
+        .map((version) => version.author_id)
+        .filter((value) => value.length > 0),
+    )];
+
+    [projectMap, userMap] = await Promise.all([
+      fetchModrinthProjectsByIds(uniqueProjectIds),
+      fetchModrinthUsersByIds(uniqueUserIds),
+    ]);
+  } catch {
+    modrinthLookupUnavailable = true;
+  }
+
+  return analyses.map((analysis) =>
+    buildModEntryFromAnalysis(analysis, versionMap, projectMap, userMap, modrinthLookupUnavailable),
+  );
 }
 
 async function openExternalLink(url: string): Promise<void> {
@@ -393,6 +641,7 @@ function ModModal({ mod, onClose }: { mod: ModEntry; onClose: () => void }) {
             <p className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground mb-2">Контрольные суммы</p>
             <div className="space-y-2">
               {[
+                { label: "SHA1", value: mod.sha1 },
                 { label: "SHA256", value: mod.sha256 },
                 { label: "MD5", value: mod.md5 },
               ].map(({ label, value }) => (
@@ -719,7 +968,7 @@ export default function App() {
     setIsProcessing(true);
 
     try {
-      const nextEntries = await Promise.all(files.map((file, index) => buildModEntry(file, index)));
+      const nextEntries = await buildModEntries(files);
       setMods(nextEntries);
     } finally {
       setIsProcessing(false);
